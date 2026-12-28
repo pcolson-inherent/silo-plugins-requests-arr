@@ -59,11 +59,22 @@ func TestEmbeddedManifestLoads(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadWithChecksum: %v", err)
 	}
+	if err := publicmanifest.Validate(m); err != nil {
+		t.Fatal(err)
+	}
 	if m.GetPluginId() != "silo.requests.arr" {
 		t.Fatalf("plugin_id = %q", m.GetPluginId())
 	}
-	if len(m.GetCapabilities()) != 1 || m.GetCapabilities()[0].GetType() != "request_router.v1" {
-		t.Fatalf("expected one request_router.v1 capability, got %+v", m.GetCapabilities())
+	if len(m.GetCapabilities()) != 2 || m.GetCapabilities()[1].GetType() != "http_routes.v1" || m.GetCapabilities()[0].GetType() != "request_router.v1" {
+		t.Fatalf("expected request_router.v1 and http_routes.v1, got %+v", m.GetCapabilities())
+	}
+	if len(m.GetHttpRoutes()) != 2 {
+		t.Fatal("missing interactive routes")
+	}
+	for _, route := range m.GetHttpRoutes() {
+		if route.GetAccess() != "admin" || route.GetPath() != "/interactive" || (route.GetMethod() == "GET" && (!route.GetNavigable() || route.GetNavigationKind() != "admin")) {
+			t.Errorf("unexpected route: %v", route)
+		}
 	}
 }
 
@@ -119,5 +130,26 @@ func TestManifestDeclaresDownloadProgress(t *testing.T) {
 	}
 	if !m.GetCapabilities()[0].GetRequestRouter().GetReportsDownloadProgress() {
 		t.Fatalf("request_router.reports_download_progress = false, want true")
+	}
+}
+
+// Silo Web drops hidden fields on save. Turning the picker off must restore
+// the operator's previous settings rather than the automatic defaults.
+func TestInteractiveModePreservesAutomaticFields(t *testing.T) {
+	m, err := publicmanifest.LoadWithChecksum(manifestJSON, version)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fields := m.GetCapabilities()[0].GetConfigSchema()[0].GetAdminForm().GetFields()
+	for _, key := range []string{"monitor", "search_on_add"} {
+		i := slices.IndexFunc(fields, func(f *pluginv1.AdminFormField) bool { return f.GetKey() == key })
+		if i < 0 {
+			t.Fatalf("missing %s", key)
+		}
+		for _, c := range fields[i].GetShowWhen() {
+			if c.GetField() == "interactive_search" {
+				t.Errorf("%s would be lost on save", key)
+			}
+		}
 	}
 }

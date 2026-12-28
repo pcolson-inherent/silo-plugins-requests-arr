@@ -81,6 +81,7 @@ type addSeriesOptions struct {
 // whether a series is fulfilled. Kept separate from seriesResource so the add
 // payload does not grow read-only fields.
 type seriesStatusResource struct {
+	TVDBID     int                    `json:"tvdbId"`
 	ID         int                    `json:"id,omitempty"`
 	Statistics seriesStatisticsSubset `json:"statistics"`
 	Seasons    []seasonResource       `json:"seasons"`
@@ -181,7 +182,12 @@ func (c *SonarrClient) SubmitSeries(ctx context.Context, req Request, integratio
 		return FulfillmentResult{}, err
 	}
 	byAirDate := datedSeasons(req)
-	if byAirDate {
+	if integration.Interactive {
+		series.Monitored = false
+		series.MonitorNewItems = "none"
+		series.Seasons = nil
+		series.AddOptions = addSeriesOptions{Monitor: "none"}
+	} else if byAirDate {
 		// Sonarr lists the episodes to match only after it adds the series,
 		// so it is added with nothing monitored or searched and its seasons
 		// are monitored once matched (see adoptSeries).
@@ -242,7 +248,7 @@ func (c *SonarrClient) SubmitSeries(ctx context.Context, req Request, integratio
 			}
 			return resultFromSeries(existing), nil
 		}
-		if byAirDate {
+		if byAirDate || integration.Interactive {
 			// There is no add-time search to make progress without the ID.
 			return FulfillmentResult{}, ErrStillAdding
 		}
@@ -290,7 +296,7 @@ func noRequestedSeasonError(requested []int) error {
 // Sonarr has finished adding the series (see waitUntilAdded), which it may
 // still be doing: just added, or added by an attempt whose answer was lost.
 func (c *SonarrClient) adoptSeries(ctx context.Context, client *httpclient.Client, existing seriesResource, req Request, integration Instance) (FulfillmentResult, error) {
-	if len(req.Seasons) == 0 {
+	if integration.Interactive || len(req.Seasons) == 0 {
 		return resultFromSeries(existing), nil
 	}
 	selection := seasonSelection{whole: req.Seasons}
@@ -522,7 +528,7 @@ func (c *SonarrClient) CheckSeriesStatus(ctx context.Context, req Request, integ
 	var series *seriesStatusResource
 	selection := seasonSelection{whole: req.Seasons}
 	var episodes []episodeResource
-	if datedSeasons(req) {
+	if integration.Interactive || datedSeasons(req) {
 		// Resolve the same seasons and episode IDs used for submission.
 		read, err := c.seriesByID(ctx, client, seriesID)
 		if isNotFound(err) {
@@ -532,11 +538,24 @@ func (c *SonarrClient) CheckSeriesStatus(ctx context.Context, req Request, integ
 			return FulfillmentStatus{}, err
 		}
 		series = &read
-		episodes, err = regularEpisodes(ctx, client, seriesID, series.Seasons)
+		if integration.Interactive {
+			if !read.matches(seriesID, req) {
+				return removedStatus("sonarr", seriesID, "series"), nil
+			}
+			if read.AddOptions != nil {
+				return FulfillmentStatus{Status: StatusQueued, IntegrationKind: "sonarr", ExternalID: req.ExternalID, ExternalStatus: "adding"}, nil
+			}
+			episodes, selection, err = selectedEpisodes(ctx, client, seriesID, req)
+		} else {
+			episodes, err = regularEpisodes(ctx, client, seriesID, series.Seasons)
+			selection = matchSeasons(episodes, req)
+		}
+		if integration.Interactive && isNotFound(err) {
+			return removedStatus("sonarr", seriesID, "series"), nil
+		}
 		if err != nil {
 			return FulfillmentStatus{}, err
 		}
-		selection = matchSeasons(episodes, req)
 	}
 	queues, err := c.queueDetails(ctx, client, seriesID)
 	if err != nil {
@@ -575,7 +594,11 @@ func (c *SonarrClient) CheckSeriesStatus(ctx context.Context, req Request, integ
 			series = &read
 		}
 		stats := series.Statistics
-		if len(req.Seasons) > 0 {
+		// Interactive requests count all selected episodes below, since
+		// Sonarr omits unmonitored gaps from its totals.
+		if integration.Interactive {
+			stats = seriesStatisticsSubset{}
+		} else if len(req.Seasons) > 0 {
 			stats = seriesStatisticsSubset{}
 			for _, season := range series.Seasons {
 				if season.Statistics != nil && slices.Contains(selection.whole, season.SeasonNumber) {
@@ -589,14 +612,14 @@ func (c *SonarrClient) CheckSeriesStatus(ctx context.Context, req Request, integ
 		// split. Count partial matches directly and flag gaps for retry.
 		now := time.Now().UTC()
 		for _, e := range episodes {
-			partial := selection.partial[e.ID]
-			if !partial && !slices.Contains(selection.whole, e.SeasonNumber) {
+			countDirectly := integration.Interactive || selection.partial[e.ID]
+			if !countDirectly && !slices.Contains(selection.whole, e.SeasonNumber) {
 				continue
 			}
 			if !e.HasFile && !e.aired(now) {
 				continue
 			}
-			if !e.Monitored && !e.HasFile {
+			if !integration.Interactive && !e.Monitored && !e.HasFile {
 				return FulfillmentStatus{
 					Status:          StatusFailed,
 					IntegrationKind: "sonarr",
@@ -605,7 +628,7 @@ func (c *SonarrClient) CheckSeriesStatus(ctx context.Context, req Request, integ
 					Message:         fmt.Sprintf("Sonarr has unmonitored missing episodes in season %d. Retry the request to monitor them.", e.SeasonNumber),
 				}, nil
 			}
-			if partial {
+			if countDirectly {
 				stats.EpisodeCount++
 				if e.HasFile {
 					stats.EpisodeFileCount++

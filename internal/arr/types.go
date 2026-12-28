@@ -62,6 +62,7 @@ type Instance struct {
 	ID                    string
 	Kind                  string // "radarr" | "sonarr" (from config service_kind)
 	Enabled               bool
+	Interactive           bool
 	BaseURL               string
 	APIKeyRef             string
 	RootFolder            string

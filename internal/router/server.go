@@ -18,10 +18,11 @@ import (
 )
 
 // Server implements the request_router.v1 RPCs over the plugin-local arr
-// backend. It holds no state and stores no credentials; every call carries its
-// own connections.
+// backend and the admin-only release picker.
 type Server struct {
 	pluginv1.UnimplementedRequestRouterServer
+	pluginv1.UnimplementedHttpRoutesServer
+	picker releasePicker
 }
 
 // New returns a ready-to-serve request router.
@@ -78,13 +79,22 @@ func kindForMediaType(mt arr.MediaType) string {
 	return "radarr"
 }
 
+// CheckStatus receives the base connection without the rule overrides used at
+// fulfillment. Silo round-trips the target ID, including across plugin restarts.
+// Plain numeric IDs retain the original automatic behavior.
+const interactivePrefix = "interactive:"
+
 // Fulfill routes the request onto configured instances and submits one target
 // per requested quality that has a matching default instance.
 func (s *Server) Fulfill(ctx context.Context, req *pluginv1.FulfillRequest) (*pluginv1.FulfillResponse, error) {
 	r := descriptorToRequest(req.GetRequest())
+	calls := make(map[string]*connectionCall)
 	instances := make([]arr.Instance, 0, len(req.GetConnections()))
 	for _, c := range req.GetConnections() {
-		instances = append(instances, instanceFromConnection(c))
+		in := instanceFromConnection(c)
+		instances = append(instances, in)
+		calls[in.ID] = s.picker.begin(in, false)
+		defer s.picker.end(calls[in.ID])
 	}
 
 	qualities := make([]arr.RequestedQuality, 0, len(req.GetQualities()))
@@ -119,6 +129,12 @@ func (s *Server) Fulfill(ctx context.Context, req *pluginv1.FulfillRequest) (*pl
 			t.Status = string(arr.StatusQueued)
 			t.ExternalId = result.ExternalID
 			t.ExternalStatus = result.ExternalStatus
+			if resolved.Interactive {
+				t.ExternalId = interactivePrefix + result.ExternalID
+				target := r
+				target.ExternalID = result.ExternalID
+				s.picker.track(target, calls[resolved.ID], pt.Quality, true)
+			}
 		}
 		targets = append(targets, t)
 	}
@@ -146,20 +162,26 @@ func submit(ctx context.Context, r arr.Request, in arr.Instance) (arr.Fulfillmen
 // skipped so one unreachable instance does not blank the whole response.
 func (s *Server) CheckStatus(ctx context.Context, req *pluginv1.CheckStatusRequest) (*pluginv1.CheckStatusResponse, error) {
 	r := descriptorToRequest(req.GetRequest())
-	byID := make(map[string]arr.Instance, len(req.GetConnections()))
+	byID := make(map[string]*connectionCall, len(req.GetConnections()))
 	for _, c := range req.GetConnections() {
 		in := instanceFromConnection(c)
-		byID[in.ID] = in
+		byID[in.ID] = s.picker.begin(in, true)
+		defer s.picker.end(byID[in.ID])
 	}
 
 	var statuses []*pluginv1.TargetStatus
 	for _, tref := range req.GetTargets() {
-		in, ok := byID[tref.GetConnectionId()]
+		call, ok := byID[tref.GetConnectionId()]
 		if !ok {
+			missing := s.picker.begin(arr.Instance{ID: tref.GetConnectionId()}, true)
+			s.picker.end(missing)
 			continue
 		}
 		probe := r
-		probe.ExternalID = tref.GetExternalId()
+		id, manual := strings.CutPrefix(tref.GetExternalId(), interactivePrefix)
+		probe.ExternalID = id
+		in := call.instance
+		in.Interactive = manual
 
 		var st arr.FulfillmentStatus
 		var err error
@@ -171,7 +193,11 @@ func (s *Server) CheckStatus(ctx context.Context, req *pluginv1.CheckStatusReque
 		default:
 			continue
 		}
+		if manual {
+			s.picker.track(probe, call, tref.GetQuality(), err == nil && st.ExternalStatus == "not_in_queue")
+		}
 		if err != nil {
+			s.picker.revokeUnconfirmed(call)
 			continue
 		}
 		statuses = append(statuses, &pluginv1.TargetStatus{

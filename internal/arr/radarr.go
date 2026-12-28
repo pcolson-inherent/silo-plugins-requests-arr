@@ -37,6 +37,7 @@ type addMovieOptions struct {
 // whether a movie is fulfilled. It is a separate type from movieResource so the
 // add payload does not grow read-only fields.
 type movieStatusResource struct {
+	TMDBID  int  `json:"tmdbId"`
 	ID      int  `json:"id,omitempty"`
 	HasFile bool `json:"hasFile"`
 }
@@ -102,6 +103,11 @@ func (c *RadarrClient) SubmitMovie(ctx context.Context, req Request, integration
 		Monitor: StringOption(integration.Options, "monitor", "movieOnly"),
 	}
 
+	if integration.Interactive {
+		movie.Monitored = false
+		movie.AddOptions = addMovieOptions{Monitor: "none"}
+	}
+
 	var created movieResource
 	if postErr := client.PostJSON(ctx, "/api/v3/movie", movie, &created); postErr != nil {
 		// The movie may have been added between the preflight lookup and POST,
@@ -118,6 +124,9 @@ func (c *RadarrClient) SubmitMovie(ctx context.Context, req Request, integration
 		// ID the reconcile loop cannot advance the request.
 		if existing, found, lookupErr := c.findMovieByTMDBID(ctx, client, req.TMDBID); lookupErr == nil && found {
 			return resultFromMovie(existing), nil
+		}
+		if integration.Interactive {
+			return FulfillmentResult{}, fmt.Errorf("radarr: movie ID unavailable for interactive search, retry the request")
 		}
 		return AcceptedWithoutResponse("radarr"), nil
 	}
@@ -150,6 +159,17 @@ func (c *RadarrClient) CheckMovieStatus(ctx context.Context, req Request, integr
 		}, nil
 	}
 
+	var movie movieStatusResource
+	var err error
+	if integration.Interactive {
+		movie, err = c.movieByID(ctx, client, movieID)
+		if isNotFound(err) || (err == nil && !movie.matches(movieID, req)) {
+			return removedStatus("radarr", movieID, "movie"), nil
+		}
+		if err != nil {
+			return FulfillmentStatus{}, err
+		}
+	}
 	queues, err := c.queueDetails(ctx, client, movieID)
 	if err != nil {
 		return FulfillmentStatus{}, err
@@ -160,7 +180,9 @@ func (c *RadarrClient) CheckMovieStatus(ctx context.Context, req Request, integr
 	// queue evaluation reports "queued" for a fulfilled request forever, and the
 	// host never sees a target reach a terminal state.
 	if len(queues) == 0 {
-		movie, err := c.movieByID(ctx, client, movieID)
+		if !integration.Interactive {
+			movie, err = c.movieByID(ctx, client, movieID)
+		}
 		if isNotFound(err) {
 			return removedStatus("radarr", movieID, "movie"), nil
 		}

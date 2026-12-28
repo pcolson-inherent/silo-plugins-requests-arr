@@ -11,9 +11,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Silo-Community/silo-plugins-requests-arr/internal/arr"
-
 	pluginv1 "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginproto/silo/plugin/v1"
+	"google.golang.org/protobuf/types/known/structpb"
+
+	"github.com/Silo-Community/silo-plugins-requests-arr/internal/arr"
 )
 
 func servePicker(t *testing.T, s *Server, role, user, body string, want int32) string {
@@ -82,7 +83,7 @@ func TestInteractiveSearch(t *testing.T) {
 					adds.Add(1)
 					fmt.Fprint(w, `{"id":72}`)
 				case "GET /api/v3/series/72", "GET /api/v3/movie/72":
-					fmt.Fprint(w, `{"id":72,"statistics":{"episodeCount":1,"episodeFileCount":1}}`)
+					fmt.Fprint(w, `{"id":72,"tvdbId":44,"tmdbId":44,"statistics":{"episodeCount":1,"episodeFileCount":1}}`)
 				case "GET /api/v3/episode":
 					fmt.Fprint(w, `[{"id":7,"seasonNumber":1,"episodeNumber":1,"airDate":"2020-01-01"},{"id":8,"seasonNumber":2,"episodeNumber":1,"airDate":"2021-01-01"},{"id":9,"seasonNumber":2,"episodeNumber":2,"airDate":"2021-01-02","hasFile":true}]`)
 				case "GET /api/v3/release":
@@ -112,7 +113,7 @@ func TestInteractiveSearch(t *testing.T) {
 			req := &pluginv1.FulfillRequest{Request: &pluginv1.RequestDescriptor{Title: "First Light", MediaType: media, ExternalIds: map[string]string{idKey: "44"}, Seasons: []int32{2}}, Qualities: []*pluginv1.RequestedQuality{{Id: "HD"}}, Connections: []*pluginv1.RouterConnection{conn}}
 			s := New()
 			out, err := s.Fulfill(t.Context(), req)
-			if err != nil || len(out.GetTargets()) != 1 || out.Targets[0].ExternalId != "72" || adds.Load() != 1 {
+			if err != nil || len(out.GetTargets()) != 1 || out.Targets[0].ExternalId != "interactive:72" || adds.Load() != 1 {
 				t.Fatalf("fulfill: %v %v", out, err)
 			}
 			servePicker(t, s, "user", "4", "", 403)
@@ -121,11 +122,18 @@ func TestInteractiveSearch(t *testing.T) {
 			if !strings.Contains(page, "First Light") {
 				t.Fatal("missing approved title")
 			}
-			// A new process rebuilds the picker on the next host status check.
-			s = New()
-			st, err := s.CheckStatus(t.Context(), &pluginv1.CheckStatusRequest{Request: req.Request, Connections: req.Connections, Targets: []*pluginv1.TargetRef{{Quality: "HD", ConnectionId: "arr", ExternalId: "72"}}})
-			if err != nil || len(st.GetStatuses()) != 1 || st.Statuses[0].Status != "queued" {
-				t.Fatalf("status: %v %v", st, err)
+			// A rule enabled manual mode on a connection whose base setting is off.
+			conn.Config.Fields["interactive_search"] = structpb.NewBoolValue(false)
+			check := &pluginv1.CheckStatusRequest{Request: req.Request, Connections: req.Connections, Targets: []*pluginv1.TargetRef{{Quality: "HD", ConnectionId: "arr", ExternalId: out.Targets[0].ExternalId}}}
+			for _, server := range []*Server{s, New()} {
+				s = server
+				st, err := s.CheckStatus(t.Context(), check)
+				if err != nil || len(st.GetStatuses()) != 1 || st.Statuses[0].Status != "queued" {
+					t.Fatalf("status: %v %v", st, err)
+				}
+				if !strings.Contains(servePicker(t, s, "admin", "1", "", 200), "First Light") {
+					t.Fatal("manual request lost on refresh")
+				}
 			}
 			target := "target=" + formValue(t, servePicker(t, s, "admin", "1", "", 200), "target")
 			if service == "sonarr" {
@@ -164,12 +172,11 @@ func TestPickerInvalidatesChoices(t *testing.T) {
 			s.picker.track(req, in, "HD", true)
 			key := formValue(t, servePicker(t, s, "admin", "1", "", 200), "target")
 			target := s.picker.targets[key]
-			target.viewer = 1
-			target.choices = map[string]arr.ReleaseRef{"one": {Guid: "test", IndexerID: 3}}
-			target.until = time.Now().Add(time.Minute)
+			target.search = &releaseSearch{viewer: 1, choices: map[string]arr.Choice{"one": {}}, until: time.Now().Add(time.Minute), cancel: func() {}, done: make(chan struct{})}
+			close(target.search.done)
 			switch reason {
 			case "expired":
-				target.until = time.Now().Add(-time.Second)
+				target.search.until = time.Now().Add(-time.Second)
 			case "rotated":
 				in.APIKeyRef = "replacement"
 			case "disabled":

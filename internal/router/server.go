@@ -79,6 +79,11 @@ func kindForMediaType(mt arr.MediaType) string {
 	return "radarr"
 }
 
+// CheckStatus receives the base connection without the rule overrides used at
+// fulfillment. Silo round-trips the target ID, including across plugin restarts.
+// Plain numeric IDs retain the original automatic behavior.
+const interactivePrefix = "interactive:"
+
 // Fulfill routes the request onto configured instances and submits one target
 // per requested quality that has a matching default instance.
 func (s *Server) Fulfill(ctx context.Context, req *pluginv1.FulfillRequest) (*pluginv1.FulfillResponse, error) {
@@ -121,6 +126,7 @@ func (s *Server) Fulfill(ctx context.Context, req *pluginv1.FulfillRequest) (*pl
 			t.ExternalId = result.ExternalID
 			t.ExternalStatus = result.ExternalStatus
 			if resolved.Interactive {
+				t.ExternalId = interactivePrefix + result.ExternalID
 				target := r
 				target.ExternalID = result.ExternalID
 				s.picker.track(target, resolved, pt.Quality, true)
@@ -160,12 +166,19 @@ func (s *Server) CheckStatus(ctx context.Context, req *pluginv1.CheckStatusReque
 
 	var statuses []*pluginv1.TargetStatus
 	for _, tref := range req.GetTargets() {
-		in, ok := byID[tref.GetConnectionId()]
+		base, ok := byID[tref.GetConnectionId()]
+		base.ID = tref.GetConnectionId()
+		probe := r
+		id, manual := strings.CutPrefix(tref.GetExternalId(), interactivePrefix)
+		probe.ExternalID = id
+		in := base
+		in.Interactive = manual
+		if manual {
+			s.picker.invalidateChanged(probe, base, tref.GetQuality(), ok)
+		}
 		if !ok {
 			continue
 		}
-		probe := r
-		probe.ExternalID = tref.GetExternalId()
 
 		var st arr.FulfillmentStatus
 		var err error
@@ -177,10 +190,12 @@ func (s *Server) CheckStatus(ctx context.Context, req *pluginv1.CheckStatusReque
 		default:
 			continue
 		}
+		if manual {
+			s.picker.track(probe, base, tref.GetQuality(), err == nil && st.ExternalStatus == "not_in_queue")
+		}
 		if err != nil {
 			continue
 		}
-		s.picker.track(probe, in, tref.GetQuality(), in.Interactive && st.ExternalStatus == "not_in_queue")
 		statuses = append(statuses, &pluginv1.TargetStatus{
 			Quality:        tref.GetQuality(),
 			ConnectionId:   tref.GetConnectionId(),

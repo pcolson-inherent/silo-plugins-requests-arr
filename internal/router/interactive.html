@@ -30,7 +30,13 @@ select{background:#303443;color:white}a,b{color:#aab8ff}
 {{if .Message}}<p role="status">{{.Message}}</p>
 {{else if .Target.Key}}
 <p>{{.Target.Service}} · {{.Target.Quality}} · {{.Target.Title}}{{if .Scope}} · {{.Scope}}{{end}}</p>
-{{if .Scopes}}
+{{if .Poll}}
+<section><form method="post">
+<input type="hidden" name="target" value="{{.Target.Key}}">
+<span role="status">Still searching. Check again in a few seconds.</span>
+<button name="poll" value="{{.Poll}}">Check results</button>
+</form></section>
+{{else if .Scopes}}
 <section><form method="post">
 <input type="hidden" name="target" value="{{.Target.Key}}">
 <label for="scope">Missing episodes</label>

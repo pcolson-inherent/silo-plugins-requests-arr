@@ -28,6 +28,14 @@ func selectedEpisodes(ctx context.Context, client *httpclient.Client, id int, re
 	return episodes, selection, nil
 }
 
+func (movie movieStatusResource) matches(id int, req Request) bool {
+	return movie.ID == id && req.TMDBID > 0 && movie.TMDBID == req.TMDBID
+}
+
+func (series seriesStatusResource) matches(id int, req Request) bool {
+	return series.ID == id && req.TVDBID != nil && *req.TVDBID > 0 && series.TVDBID == *req.TVDBID
+}
+
 type SearchScope struct {
 	Key, Label string
 	query      string
@@ -41,12 +49,19 @@ func SearchScopes(ctx context.Context, in Instance, req Request) ([]SearchScope,
 		return nil, fmt.Errorf("invalid interactive target")
 	}
 	client := httpclient.New(in.BaseURL, in.APIKeyRef, nil)
-	if req.MediaType == MediaTypeMovie {
+	if req.MediaType == MediaTypeMovie && in.Kind == "radarr" {
 		movie, err := NewRadarrClient(nil).movieByID(ctx, client, id)
-		if err != nil || movie.HasFile {
+		if err != nil || !movie.matches(id, req) || movie.HasFile {
 			return nil, err
 		}
 		return []SearchScope{{Key: "movie", Label: "Movie", query: fmt.Sprintf("movieId=%d", id)}}, nil
+	}
+	if req.MediaType != MediaTypeSeries || in.Kind != "sonarr" {
+		return nil, fmt.Errorf("incompatible connection")
+	}
+	series, err := NewSonarrClient(nil).seriesByID(ctx, client, id)
+	if err != nil || !series.matches(id, req) {
+		return nil, err
 	}
 	episodes, selection, err := selectedEpisodes(ctx, client, id, req)
 	if err != nil {
@@ -119,6 +134,57 @@ func (scope SearchScope) Search(ctx context.Context, in Instance, req Request) (
 	return slices.DeleteFunc(releases, func(r Release) bool { return !r.matches(id, scope) }), nil
 }
 
-func (ref ReleaseRef) Grab(ctx context.Context, in Instance) error {
-	return httpclient.New(in.BaseURL, in.APIKeyRef, nil).PostJSON(ctx, "/api/v3/release", ref, nil)
+// Choice retains the episode mapping used to approve this result, never the
+// indexer's download URL. Only ReleaseRef goes back to the service.
+type Choice struct {
+	ref      ReleaseRef
+	scope    string
+	episodes []int
+}
+
+func (r Release) Choice(scope string) Choice {
+	choice := Choice{ref: r.ReleaseRef, scope: scope}
+	if scope == "movie" {
+		return choice
+	}
+	for _, e := range r.MappedEpisodeInfo {
+		choice.episodes = append(choice.episodes, e.ID)
+	}
+	return choice
+}
+
+func (c Choice) StillMissing(ctx context.Context, in Instance, req Request) (bool, error) {
+	scopes, err := SearchScopes(ctx, in, req)
+	if err != nil {
+		return false, err
+	}
+	i := slices.IndexFunc(scopes, func(s SearchScope) bool { return s.Key == c.scope })
+	if i < 0 {
+		return false, nil
+	}
+	for _, id := range c.episodes {
+		if !scopes[i].allowed[id] {
+			return false, nil
+		}
+	}
+	id, _ := strconv.Atoi(req.ExternalID)
+	client := httpclient.New(in.BaseURL, in.APIKeyRef, nil)
+	if req.MediaType == MediaTypeMovie {
+		queue, err := NewRadarrClient(nil).queueDetails(ctx, client, id)
+		return len(queue) == 0, err
+	}
+	queue, err := NewSonarrClient(nil).queueDetails(ctx, client, id)
+	if err != nil {
+		return false, err
+	}
+	for _, q := range queue {
+		if q.EpisodeID == 0 || slices.Contains(c.episodes, q.EpisodeID) {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+func (c Choice) Grab(ctx context.Context, in Instance) error {
+	return httpclient.New(in.BaseURL, in.APIKeyRef, nil).PostJSON(ctx, "/api/v3/release", c.ref, nil)
 }

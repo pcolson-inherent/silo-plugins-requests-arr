@@ -81,6 +81,7 @@ type addSeriesOptions struct {
 // whether a series is fulfilled. Kept separate from seriesResource so the add
 // payload does not grow read-only fields.
 type seriesStatusResource struct {
+	TVDBID     int                    `json:"tvdbId"`
 	ID         int                    `json:"id,omitempty"`
 	Statistics seriesStatisticsSubset `json:"statistics"`
 	Seasons    []seasonResource       `json:"seasons"`
@@ -527,7 +528,7 @@ func (c *SonarrClient) CheckSeriesStatus(ctx context.Context, req Request, integ
 	var series *seriesStatusResource
 	selection := seasonSelection{whole: req.Seasons}
 	var episodes []episodeResource
-	if datedSeasons(req) && !integration.Interactive {
+	if integration.Interactive || datedSeasons(req) {
 		// Resolve the same seasons and episode IDs used for submission.
 		read, err := c.seriesByID(ctx, client, seriesID)
 		if isNotFound(err) {
@@ -537,16 +538,16 @@ func (c *SonarrClient) CheckSeriesStatus(ctx context.Context, req Request, integ
 			return FulfillmentStatus{}, err
 		}
 		series = &read
-		episodes, err = regularEpisodes(ctx, client, seriesID, series.Seasons)
-		if err != nil {
-			return FulfillmentStatus{}, err
+		if integration.Interactive {
+			if !read.matches(seriesID, req) {
+				return removedStatus("sonarr", seriesID, "series"), nil
+			}
+			episodes, selection, err = selectedEpisodes(ctx, client, seriesID, req)
+		} else {
+			episodes, err = regularEpisodes(ctx, client, seriesID, series.Seasons)
+			selection = matchSeasons(episodes, req)
 		}
-		selection = matchSeasons(episodes, req)
-	}
-	if integration.Interactive {
-		var err error
-		episodes, selection, err = selectedEpisodes(ctx, client, seriesID, req)
-		if isNotFound(err) {
+		if integration.Interactive && isNotFound(err) {
 			return removedStatus("sonarr", seriesID, "series"), nil
 		}
 		if err != nil {

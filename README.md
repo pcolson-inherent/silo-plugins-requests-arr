@@ -10,23 +10,31 @@ per-instance root folder / quality profile / tags) and trigger the add + search.
 
 To choose releases yourself, enable **Interactive Search** on each relevant
 server in Silo's request settings. It is off by default. Keep approval enabled
-in Silo if you want to review requests before adding titles.
+in Silo if you want to review requests before adding titles. **Search on add**
+and **Monitor** stay visible and retain their settings. Each new target keeps
+the mode selected at approval, including any routing rule override. Changing
+the default affects future requests.
 
 1. Approve a request as usual. The plugin adds new titles unmonitored,
    without an automatic search. It leaves existing titles alone. Existing
    monitoring and any external automation can still start downloads.
 2. In Silo Web, open the Sonarr & Radarr Requests plugin's admin menu and
    select **Interactive Search**. Search a movie or choose a missing episode
-   or season. A partial season match only offers individual episodes.
+   or season. A partial season match only offers individual episodes. For
+   slower indexers, use **Check results** to retrieve the same search.
+   Searches time out after two minutes.
 3. Compare eligible releases and select **Download** once. The service must
    map the release to the requested movie or to missing, aired episodes in
-   the selection. Rejected releases are excluded. Check progress in Silo.
+   the selection. The plugin checks the remote title ID, files and queue
+   again before sending a release. Check progress in Silo.
    For another episode, wait for the queue to clear and Silo to refresh.
 
 Silo supplies connection settings and credentials on router calls. The admin
 page uses the active target and connection held in plugin memory for up to
 15 minutes from the last submission or status refresh. Nothing is written to
-disk. After a restart, wait for the next status refresh. Cancellation is not
+disk by the plugin. Silo stores manual target IDs as `interactive:<id>`
+and automatic target IDs as the original numeric ID. After a restart,
+wait for the next status refresh. Cancellation is not
 pushed to the plugin, so a canceled request can remain visible until expiry.
 A new search replaces the previous results for that target. Selections expire
 after five minutes and only the administrator who searched can use them.

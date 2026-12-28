@@ -37,6 +37,7 @@ type addMovieOptions struct {
 // whether a movie is fulfilled. It is a separate type from movieResource so the
 // add payload does not grow read-only fields.
 type movieStatusResource struct {
+	TMDBID  int  `json:"tmdbId"`
 	ID      int  `json:"id,omitempty"`
 	HasFile bool `json:"hasFile"`
 }
@@ -158,6 +159,17 @@ func (c *RadarrClient) CheckMovieStatus(ctx context.Context, req Request, integr
 		}, nil
 	}
 
+	var movie movieStatusResource
+	var err error
+	if integration.Interactive {
+		movie, err = c.movieByID(ctx, client, movieID)
+		if isNotFound(err) || (err == nil && !movie.matches(movieID, req)) {
+			return removedStatus("radarr", movieID, "movie"), nil
+		}
+		if err != nil {
+			return FulfillmentStatus{}, err
+		}
+	}
 	queues, err := c.queueDetails(ctx, client, movieID)
 	if err != nil {
 		return FulfillmentStatus{}, err
@@ -168,7 +180,9 @@ func (c *RadarrClient) CheckMovieStatus(ctx context.Context, req Request, integr
 	// queue evaluation reports "queued" for a fulfilled request forever, and the
 	// host never sees a target reach a terminal state.
 	if len(queues) == 0 {
-		movie, err := c.movieByID(ctx, client, movieID)
+		if !integration.Interactive {
+			movie, err = c.movieByID(ctx, client, movieID)
+		}
 		if isNotFound(err) {
 			return removedStatus("radarr", movieID, "movie"), nil
 		}

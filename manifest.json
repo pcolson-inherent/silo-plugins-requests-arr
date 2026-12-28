@@ -120,7 +120,7 @@
               {
                 "key": "interactive_search",
                 "label": "Interactive Search",
-                "description": "Choose releases on the plugin admin page. Overrides Search on add and Monitor for new titles. Existing monitoring stays active.",
+                "description": "Choose releases on the plugin admin page. New requests ignore Search on add and Monitor while this is on. Existing monitoring stays active.",
                 "control": "ADMIN_FORM_CONTROL_SWITCH",
                 "default_value": false
               },
@@ -128,15 +128,7 @@
                 "key": "search_on_add",
                 "label": "Search on add",
                 "control": "ADMIN_FORM_CONTROL_SWITCH",
-                "default_value": true,
-                "show_when": [
-                  {
-                    "field": "interactive_search",
-                    "equals": [
-                      "false"
-                    ]
-                  }
-                ]
+                "default_value": true
               },
               {
                 "key": "monitor",
@@ -145,12 +137,6 @@
                 "control": "ADMIN_FORM_CONTROL_SELECT",
                 "default_value": "all",
                 "show_when": [
-                  {
-                    "field": "interactive_search",
-                    "equals": [
-                      "false"
-                    ]
-                  },
                   {
                     "field": "service_kind",
                     "equals": [

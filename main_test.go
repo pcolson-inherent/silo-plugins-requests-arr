@@ -132,3 +132,24 @@ func TestManifestDeclaresDownloadProgress(t *testing.T) {
 		t.Fatalf("request_router.reports_download_progress = false, want true")
 	}
 }
+
+// Silo Web drops hidden fields on save. Turning the picker off must restore
+// the operator's previous settings rather than the automatic defaults.
+func TestInteractiveModePreservesAutomaticFields(t *testing.T) {
+	m, err := publicmanifest.LoadWithChecksum(manifestJSON, version)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fields := m.GetCapabilities()[0].GetConfigSchema()[0].GetAdminForm().GetFields()
+	for _, key := range []string{"monitor", "search_on_add"} {
+		i := slices.IndexFunc(fields, func(f *pluginv1.AdminFormField) bool { return f.GetKey() == key })
+		if i < 0 {
+			t.Fatalf("missing %s", key)
+		}
+		for _, c := range fields[i].GetShowWhen() {
+			if c.GetField() == "interactive_search" {
+				t.Errorf("%s would be lost on save", key)
+			}
+		}
+	}
+}

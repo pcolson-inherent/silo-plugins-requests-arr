@@ -15,6 +15,8 @@ func TestInteractivePartialSeason(t *testing.T) {
 		switch r.URL.Path {
 		case "/api/v3/series":
 			fmt.Fprint(w, `[{"tvdbId":44,"id":72,"monitored":true}]`)
+		case "/api/v3/series/72":
+			fmt.Fprint(w, `{"id":72,"tvdbId":44}`)
 		case "/api/v3/episode":
 			fmt.Fprint(w, `[
         {"id":41,"seasonNumber":3,"episodeNumber":1,"airDate":"2021-01-01"},

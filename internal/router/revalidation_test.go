@@ -16,7 +16,7 @@ import (
 
 func TestPickerRechecksBeforeGrab(t *testing.T) {
 	for _, kind := range []string{"sonarr", "radarr"} {
-		for _, change := range []string{"imported", "queued", "identity", "connection failure"} {
+		for _, change := range []string{"imported", "queued", "identity", "connection failure", "204", "empty", "null"} {
 			t.Run(kind+"/"+change, func(t *testing.T) {
 				var changed atomic.Bool
 				var posts atomic.Int32
@@ -39,9 +39,20 @@ func TestPickerRechecksBeforeGrab(t *testing.T) {
 					case "/api/v3/episode":
 						fmt.Fprintf(w, `[{"id":8,"seasonNumber":2,"episodeNumber":1,"airDate":"2020-01-01","hasFile":%t},{"id":9,"seasonNumber":2,"episodeNumber":2,"airDate":"2020-01-02"}]`, imported)
 					case "/api/v3/queue/details":
-						if changed.Load() && change == "connection failure" {
-							w.WriteHeader(503)
-							return
+						if changed.Load() {
+							switch change {
+							case "connection failure":
+								w.WriteHeader(503)
+								return
+							case "204":
+								w.WriteHeader(204)
+								return
+							case "empty":
+								return
+							case "null":
+								fmt.Fprint(w, "null")
+								return
+							}
 						}
 						if changed.Load() && change == "queued" {
 							fmt.Fprint(w, `[{"movieId":72,"episodeId":8}]`)
@@ -69,7 +80,7 @@ func TestPickerRechecksBeforeGrab(t *testing.T) {
 					req.Seasons = []int{2}
 					scope = "s2"
 				}
-				s.picker.track(req, in, "HD", true)
+				s.picker.trackBase(req, in, "HD", true)
 				target := "target=" + formValue(t, servePicker(t, s, "admin", "1", "", 200), "target")
 				results := servePicker(t, s, "admin", "1", target+"&scope="+scope, 200)
 				changed.Store(true)
@@ -86,12 +97,12 @@ func TestPickerRechecksBeforeGrab(t *testing.T) {
 					}
 				}
 				want := int32(409)
-				if change == "connection failure" {
+				if change == "connection failure" || change == "204" || change == "empty" || change == "null" {
 					want = 502
 				}
 				servePicker(t, s, "admin", "1", target+"&grab="+formValue(t, results, "grab"), want)
 				if change == "identity" {
-					s.picker.track(req, in, "HD", true)
+					s.picker.trackBase(req, in, "HD", true)
 					key := formValue(t, servePicker(t, s, "admin", "1", "", 200), "target")
 					html := servePicker(t, s, "admin", "1", "target="+key+"&scope="+scope, 200)
 					if strings.Contains(html, "name=\"grab\"") {
@@ -129,8 +140,8 @@ func TestSlowSearchSurvivesHTTPDeadline(t *testing.T) {
 	s := New()
 	in := arr.Instance{ID: "c", Kind: "radarr", BaseURL: srv.URL, APIKeyRef: "test", Interactive: true}
 	req := arr.Request{MediaType: arr.MediaTypeMovie, TMDBID: 44, ExternalID: "72"}
-	s.picker.track(req, in, "HD", true)
-	defer s.picker.track(req, in, "HD", false)
+	s.picker.trackBase(req, in, "HD", true)
+	defer s.picker.trackBase(req, in, "HD", false)
 	target := "target=" + formValue(t, servePicker(t, s, "admin", "1", "", 200), "target")
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
@@ -162,7 +173,7 @@ func TestConfigChangeRevokesSelectionBeforeProbe(t *testing.T) {
 	defer srv.Close()
 	req := arr.Request{MediaType: arr.MediaTypeMovie, TMDBID: 44, ExternalID: "72"}
 	in := arr.Instance{ID: "c", BaseURL: srv.URL, Kind: "radarr", Interactive: true, APIKeyRef: "test"}
-	s.picker.track(req, in, "HD", true)
+	s.picker.trackBase(req, in, "HD", true)
 	key = formValue(t, servePicker(t, s, "admin", "1", "", 200), "target")
 	conn := sibConn("c", map[string]any{"service_kind": "radarr", "interactive_search": false})
 	conn.ApiKey, conn.BaseUrl = "test", srv.URL

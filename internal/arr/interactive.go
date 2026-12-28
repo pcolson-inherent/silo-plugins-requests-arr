@@ -60,7 +60,7 @@ func SearchScopes(ctx context.Context, in Instance, req Request) ([]SearchScope,
 		return nil, fmt.Errorf("incompatible connection")
 	}
 	series, err := NewSonarrClient(nil).seriesByID(ctx, client, id)
-	if err != nil || !series.matches(id, req) {
+	if err != nil || !series.matches(id, req) || series.AddOptions != nil {
 		return nil, err
 	}
 	episodes, selection, err := selectedEpisodes(ctx, client, id, req)
@@ -169,13 +169,22 @@ func (c Choice) StillMissing(ctx context.Context, in Instance, req Request) (boo
 	}
 	id, _ := strconv.Atoi(req.ExternalID)
 	client := httpclient.New(in.BaseURL, in.APIKeyRef, nil)
+	var queue []QueueResource
 	if req.MediaType == MediaTypeMovie {
-		queue, err := NewRadarrClient(nil).queueDetails(ctx, client, id)
-		return len(queue) == 0, err
+		queue, err = NewRadarrClient(nil).queueDetails(ctx, client, id)
+	} else {
+		queue, err = NewSonarrClient(nil).queueDetails(ctx, client, id)
 	}
-	queue, err := NewSonarrClient(nil).queueDetails(ctx, client, id)
 	if err != nil {
 		return false, err
+	}
+	// Only an explicit JSON array establishes queue state. A 204, empty
+	// body or null can otherwise look like a successful empty queue.
+	if queue == nil {
+		return false, fmt.Errorf("missing queue response")
+	}
+	if req.MediaType == MediaTypeMovie {
+		return len(queue) == 0, nil
 	}
 	for _, q := range queue {
 		if q.EpisodeID == 0 || slices.Contains(c.episodes, q.EpisodeID) {

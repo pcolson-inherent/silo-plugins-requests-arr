@@ -25,6 +25,8 @@ import (
 type releasePicker struct {
 	mu      sync.Mutex
 	targets map[string]*pendingTarget
+	calls   map[*connectionCall]bool
+	sending map[sendKey]bool
 }
 
 const targetLifetime = 15 * time.Minute
@@ -35,6 +37,7 @@ type pendingTarget struct {
 	quality         string
 	expires         *time.Timer
 	baseInteractive bool
+	baseKnown       bool
 	search          *releaseSearch
 	grabbing        bool
 }
@@ -45,9 +48,7 @@ func (t *pendingTarget) sameTarget(r arr.Request, in arr.Instance, quality strin
 }
 
 func (t *pendingTarget) compatible(r arr.Request, in arr.Instance) bool {
-	return t.baseInteractive == in.Interactive && t.instance.BaseURL == in.BaseURL &&
-		t.instance.APIKeyRef == in.APIKeyRef && t.instance.Kind == in.Kind &&
-		t.request.MediaType == r.MediaType && t.request.TMDBID == r.TMDBID &&
+	return sameService(t.instance, in) && t.request.MediaType == r.MediaType && t.request.TMDBID == r.TMDBID &&
 		(t.request.TVDBID == r.TVDBID || t.request.TVDBID != nil && r.TVDBID != nil && *t.request.TVDBID == *r.TVDBID) &&
 		slices.Equal(t.request.SeasonDetails, r.SeasonDetails)
 }
@@ -63,29 +64,82 @@ func (p *releasePicker) remove(key string) {
 	}
 }
 
-// Revoke old actions before making a potentially slow or failing status call.
-func (p *releasePicker) invalidateChanged(r arr.Request, base arr.Instance, quality string, present bool) {
+type sendKey struct{ connection, external string }
+
+type connectionCall struct {
+	instance    arr.Instance
+	baseKnown   bool
+	unconfirmed []string
+}
+
+func sameService(a, b arr.Instance) bool {
+	return a.BaseURL == b.BaseURL && a.APIKeyRef == b.APIKeyRef && a.Kind == b.Kind
+}
+
+// Observe the connection before any network I/O, even on automatic routes.
+// Invalidate outstanding calls too, so late replies cannot restore old URLs.
+// Only status calls carry the base mode. Fulfill may carry a rule override.
+func (p *releasePicker) begin(in arr.Instance, baseKnown bool) *connectionCall {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	call := &connectionCall{instance: in, baseKnown: baseKnown}
+	changed := func(old arr.Instance, known, mode bool) bool {
+		return !sameService(old, in) || baseKnown && known && mode != in.Interactive
+	}
+	for call := range p.calls {
+		old := call.instance
+		if old.ID == in.ID && changed(old, call.baseKnown, old.Interactive) {
+			delete(p.calls, call)
+		}
+	}
 	for key, t := range p.targets {
-		if t.instance.ID != base.ID {
+		if t.instance.ID != in.ID {
 			continue
 		}
-		if !present || t.instance.BaseURL != base.BaseURL || t.instance.APIKeyRef != base.APIKeyRef ||
-			t.instance.Kind != base.Kind ||
-			t.sameTarget(r, base, quality) && !t.compatible(r, base) {
+		if changed(t.instance, t.baseKnown, t.baseInteractive) {
 			p.remove(key)
+		} else if baseKnown {
+			if !t.baseKnown && t.baseInteractive != in.Interactive {
+				call.unconfirmed = append(call.unconfirmed, key)
+			}
+			t.baseKnown = true
+			t.baseInteractive = in.Interactive
 		}
+	}
+	if p.calls == nil {
+		p.calls = make(map[*connectionCall]bool)
+	}
+	p.calls[call] = true
+	return call
+}
+
+// The first base setting may legitimately differ from the routing override.
+// Preserve open choices on a successful refresh, fail closed on probe errors.
+func (p *releasePicker) revokeUnconfirmed(call *connectionCall) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, key := range call.unconfirmed {
+		p.remove(key)
 	}
 }
 
-func (p *releasePicker) track(r arr.Request, in arr.Instance, quality string, active bool) {
+func (p *releasePicker) end(call *connectionCall) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	delete(p.calls, call)
+}
+
+func (p *releasePicker) track(r arr.Request, call *connectionCall, quality string, active bool) {
+	in := call.instance
 	id, err := strconv.Atoi(r.ExternalID)
 	if err != nil || id <= 0 {
 		return
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if !p.calls[call] || p.sending[sendKey{in.ID, r.ExternalID}] {
+		return
+	}
 	for key, t := range p.targets {
 		if !t.sameTarget(r, in, quality) {
 			continue
@@ -102,7 +156,7 @@ func (p *releasePicker) track(r arr.Request, in arr.Instance, quality string, ac
 		p.targets = make(map[string]*pendingTarget)
 	}
 	key := rand.Text()
-	t := &pendingTarget{request: r, instance: in, quality: quality, baseInteractive: in.Interactive}
+	t := &pendingTarget{request: r, instance: in, quality: quality, baseInteractive: in.Interactive, baseKnown: call.baseKnown}
 	t.instance.Interactive = true
 	t.expires = time.AfterFunc(targetLifetime, func() {
 		p.mu.Lock()
@@ -161,7 +215,9 @@ func (s *Server) Handle(ctx context.Context, req *pluginv1.HandleHTTPRequest) (*
 		page := pickerPage{}
 		p.mu.Lock()
 		for key, t := range p.targets {
-			page.Targets = append(page.Targets, t.row(key))
+			if !t.grabbing {
+				page.Targets = append(page.Targets, t.row(key))
+			}
 		}
 		p.mu.Unlock()
 		slices.SortFunc(page.Targets, func(a, b targetRow) int { return strings.Compare(a.Title, b.Title) })
@@ -269,9 +325,24 @@ func (p *releasePicker) grab(ctx context.Context, key string, t *pendingTarget, 
 		p.mu.Unlock()
 		return expired()
 	}
-	// Consume every choice before the non-idempotent POST, even on failure.
+	// Consume this selection and keep the title reserved until POST returns,
+	// including across status refreshes that still see an empty queue.
 	p.remove(key)
+	sending := sendKey{t.instance.ID, t.request.ExternalID}
+	if p.sending[sending] {
+		p.mu.Unlock()
+		return expired()
+	}
+	if p.sending == nil {
+		p.sending = make(map[sendKey]bool)
+	}
+	p.sending[sending] = true
 	p.mu.Unlock()
+	defer func() {
+		p.mu.Lock()
+		delete(p.sending, sending)
+		p.mu.Unlock()
+	}()
 	if err != nil {
 		return renderPicker(502, pickerPage{Message: "Could not verify the current files and queue. Nothing was sent."})
 	}

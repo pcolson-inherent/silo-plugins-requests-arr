@@ -542,6 +542,9 @@ func (c *SonarrClient) CheckSeriesStatus(ctx context.Context, req Request, integ
 			if !read.matches(seriesID, req) {
 				return removedStatus("sonarr", seriesID, "series"), nil
 			}
+			if read.AddOptions != nil {
+				return FulfillmentStatus{Status: StatusQueued, IntegrationKind: "sonarr", ExternalID: req.ExternalID, ExternalStatus: "adding"}, nil
+			}
 			episodes, selection, err = selectedEpisodes(ctx, client, seriesID, req)
 		} else {
 			episodes, err = regularEpisodes(ctx, client, seriesID, series.Seasons)

@@ -169,7 +169,7 @@ func TestPickerInvalidatesChoices(t *testing.T) {
 			s := New()
 			in := arr.Instance{ID: "arr", Interactive: true, APIKeyRef: "test"}
 			req := arr.Request{ExternalID: "42", Title: "Test"}
-			s.picker.track(req, in, "HD", true)
+			s.picker.trackBase(req, in, "HD", true)
 			key := formValue(t, servePicker(t, s, "admin", "1", "", 200), "target")
 			target := s.picker.targets[key]
 			target.search = &releaseSearch{viewer: 1, choices: map[string]arr.Choice{"one": {}}, until: time.Now().Add(time.Minute), cancel: func() {}, done: make(chan struct{})}
@@ -182,8 +182,14 @@ func TestPickerInvalidatesChoices(t *testing.T) {
 			case "disabled":
 				in.Interactive = false
 			}
-			s.picker.track(req, in, "HD", reason != "completed" && in.Interactive)
+			s.picker.trackBase(req, in, "HD", reason != "completed" && in.Interactive)
 			servePicker(t, s, "admin", "1", "target="+key+"&grab=one", 409)
 		})
 	}
+}
+
+func (p *releasePicker) trackBase(req arr.Request, in arr.Instance, quality string, active bool) {
+	call := p.begin(in, true)
+	defer p.end(call)
+	p.track(req, call, quality, active)
 }

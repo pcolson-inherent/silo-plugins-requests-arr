@@ -88,9 +88,13 @@ const interactivePrefix = "interactive:"
 // per requested quality that has a matching default instance.
 func (s *Server) Fulfill(ctx context.Context, req *pluginv1.FulfillRequest) (*pluginv1.FulfillResponse, error) {
 	r := descriptorToRequest(req.GetRequest())
+	calls := make(map[string]*connectionCall)
 	instances := make([]arr.Instance, 0, len(req.GetConnections()))
 	for _, c := range req.GetConnections() {
-		instances = append(instances, instanceFromConnection(c))
+		in := instanceFromConnection(c)
+		instances = append(instances, in)
+		calls[in.ID] = s.picker.begin(in, false)
+		defer s.picker.end(calls[in.ID])
 	}
 
 	qualities := make([]arr.RequestedQuality, 0, len(req.GetQualities()))
@@ -129,7 +133,7 @@ func (s *Server) Fulfill(ctx context.Context, req *pluginv1.FulfillRequest) (*pl
 				t.ExternalId = interactivePrefix + result.ExternalID
 				target := r
 				target.ExternalID = result.ExternalID
-				s.picker.track(target, resolved, pt.Quality, true)
+				s.picker.track(target, calls[resolved.ID], pt.Quality, true)
 			}
 		}
 		targets = append(targets, t)
@@ -158,27 +162,26 @@ func submit(ctx context.Context, r arr.Request, in arr.Instance) (arr.Fulfillmen
 // skipped so one unreachable instance does not blank the whole response.
 func (s *Server) CheckStatus(ctx context.Context, req *pluginv1.CheckStatusRequest) (*pluginv1.CheckStatusResponse, error) {
 	r := descriptorToRequest(req.GetRequest())
-	byID := make(map[string]arr.Instance, len(req.GetConnections()))
+	byID := make(map[string]*connectionCall, len(req.GetConnections()))
 	for _, c := range req.GetConnections() {
 		in := instanceFromConnection(c)
-		byID[in.ID] = in
+		byID[in.ID] = s.picker.begin(in, true)
+		defer s.picker.end(byID[in.ID])
 	}
 
 	var statuses []*pluginv1.TargetStatus
 	for _, tref := range req.GetTargets() {
-		base, ok := byID[tref.GetConnectionId()]
-		base.ID = tref.GetConnectionId()
+		call, ok := byID[tref.GetConnectionId()]
+		if !ok {
+			missing := s.picker.begin(arr.Instance{ID: tref.GetConnectionId()}, true)
+			s.picker.end(missing)
+			continue
+		}
 		probe := r
 		id, manual := strings.CutPrefix(tref.GetExternalId(), interactivePrefix)
 		probe.ExternalID = id
-		in := base
+		in := call.instance
 		in.Interactive = manual
-		if manual {
-			s.picker.invalidateChanged(probe, base, tref.GetQuality(), ok)
-		}
-		if !ok {
-			continue
-		}
 
 		var st arr.FulfillmentStatus
 		var err error
@@ -191,9 +194,10 @@ func (s *Server) CheckStatus(ctx context.Context, req *pluginv1.CheckStatusReque
 			continue
 		}
 		if manual {
-			s.picker.track(probe, base, tref.GetQuality(), err == nil && st.ExternalStatus == "not_in_queue")
+			s.picker.track(probe, call, tref.GetQuality(), err == nil && st.ExternalStatus == "not_in_queue")
 		}
 		if err != nil {
+			s.picker.revokeUnconfirmed(call)
 			continue
 		}
 		statuses = append(statuses, &pluginv1.TargetStatus{

@@ -18,10 +18,11 @@ import (
 )
 
 // Server implements the request_router.v1 RPCs over the plugin-local arr
-// backend. It holds no state and stores no credentials; every call carries its
-// own connections.
+// backend and the admin-only release picker.
 type Server struct {
 	pluginv1.UnimplementedRequestRouterServer
+	pluginv1.UnimplementedHttpRoutesServer
+	picker releasePicker
 }
 
 // New returns a ready-to-serve request router.
@@ -119,6 +120,11 @@ func (s *Server) Fulfill(ctx context.Context, req *pluginv1.FulfillRequest) (*pl
 			t.Status = string(arr.StatusQueued)
 			t.ExternalId = result.ExternalID
 			t.ExternalStatus = result.ExternalStatus
+			if resolved.Interactive {
+				target := r
+				target.ExternalID = result.ExternalID
+				s.picker.track(target, resolved, pt.Quality, true)
+			}
 		}
 		targets = append(targets, t)
 	}
@@ -174,6 +180,7 @@ func (s *Server) CheckStatus(ctx context.Context, req *pluginv1.CheckStatusReque
 		if err != nil {
 			continue
 		}
+		s.picker.track(probe, in, tref.GetQuality(), in.Interactive && st.ExternalStatus == "not_in_queue")
 		statuses = append(statuses, &pluginv1.TargetStatus{
 			Quality:        tref.GetQuality(),
 			ConnectionId:   tref.GetConnectionId(),

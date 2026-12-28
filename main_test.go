@@ -59,11 +59,22 @@ func TestEmbeddedManifestLoads(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadWithChecksum: %v", err)
 	}
+	if err := publicmanifest.Validate(m); err != nil {
+		t.Fatal(err)
+	}
 	if m.GetPluginId() != "silo.requests.arr" {
 		t.Fatalf("plugin_id = %q", m.GetPluginId())
 	}
-	if len(m.GetCapabilities()) != 1 || m.GetCapabilities()[0].GetType() != "request_router.v1" {
-		t.Fatalf("expected one request_router.v1 capability, got %+v", m.GetCapabilities())
+	if len(m.GetCapabilities()) != 2 || m.GetCapabilities()[1].GetType() != "http_routes.v1" || m.GetCapabilities()[0].GetType() != "request_router.v1" {
+		t.Fatalf("expected request_router.v1 and http_routes.v1, got %+v", m.GetCapabilities())
+	}
+	if len(m.GetHttpRoutes()) != 2 {
+		t.Fatal("missing interactive routes")
+	}
+	for _, route := range m.GetHttpRoutes() {
+		if route.GetAccess() != "admin" || route.GetPath() != "/interactive" || (route.GetMethod() == "GET" && (!route.GetNavigable() || route.GetNavigationKind() != "admin")) {
+			t.Errorf("unexpected route: %v", route)
+		}
 	}
 }
 

@@ -102,6 +102,11 @@ func (c *RadarrClient) SubmitMovie(ctx context.Context, req Request, integration
 		Monitor: StringOption(integration.Options, "monitor", "movieOnly"),
 	}
 
+	if integration.Interactive {
+		movie.Monitored = false
+		movie.AddOptions = addMovieOptions{Monitor: "none"}
+	}
+
 	var created movieResource
 	if postErr := client.PostJSON(ctx, "/api/v3/movie", movie, &created); postErr != nil {
 		// The movie may have been added between the preflight lookup and POST,
@@ -118,6 +123,9 @@ func (c *RadarrClient) SubmitMovie(ctx context.Context, req Request, integration
 		// ID the reconcile loop cannot advance the request.
 		if existing, found, lookupErr := c.findMovieByTMDBID(ctx, client, req.TMDBID); lookupErr == nil && found {
 			return resultFromMovie(existing), nil
+		}
+		if integration.Interactive {
+			return FulfillmentResult{}, fmt.Errorf("radarr: movie ID unavailable for interactive search, retry the request")
 		}
 		return AcceptedWithoutResponse("radarr"), nil
 	}
